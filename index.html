@@ -478,6 +478,7 @@ body{font-family:'Open Sans',Helvetica,Arial,sans-serif;background:#F0F2F3;color
       <label>Protokollführer <input id="meta-autor" placeholder="Name …" style="width:110px" oninput="syncMetaToSection00();debouncedSave()"></label>
       <div id="sync-status"><div id="sync-dot"></div><span id="sync-label">—</span></div>
       <button class="hbtn hbtn-outline" onclick="openTeilnehmerModal()">👥 Teilnehmer</button>
+      <button class="hbtn hbtn-outline" id="btn-plan" onclick="openPlanView()" title="Protokollpunkte auf dem Grundriss anzeigen – Verortung über die BA-Nummern im Plan">🗺 Plan</button>
       <button class="hbtn hbtn-outline" id="sperre-btn" onclick="openSperreModal()">🔓 Sperrvermerk</button>
       <button class="hbtn hbtn-outline gf-toggle-btn-el" onclick="gfToggle()">🔒 GF-Anmeldung</button>
       <button class="hbtn hbtn-outline" id="proto-gf-toggle-btn" onclick="toggleProtoGF()" style="display:none">🔒 Nur GF sichtbar</button>
@@ -1562,6 +1563,218 @@ function openTpOptions(){
   document.getElementById("tp-opt-modal").style.display="flex";
 }
 function closeTpOptions(){document.getElementById("tp-opt-modal").style.display="none";}
+
+// ===================== Plan-Ansicht: Protokollpunkte auf dem Grundriss =====================
+// Pläne (PDF) werden je Projektordner im Bucket protokoll-anlagen unter plaene/<ordner_id>/ abgelegt,
+// die Liste steht in plaene/<ordner_id>/plaene.json. Verortung automatisch: die BA-Bezeichnungen
+// („BA#9 Sushi“, „#BA7.8.1“ …) stehen als Text im PDF; Abschnitte mit gleicher BA-Nummer bekommen dort einen Pin.
+const PV={plaene:[],cur:0,zoom:1,selBA:null,hideDone:true,docs:{},anchors:{},busy:false};
+const PV_BA_RE=/(?:^|[^A-Za-z0-9])#?BA\s*#?\s*(\d+(?:\.\d+)*[a-z]?)/i;
+function pvBA(label){const m=String(label||"").match(PV_BA_RE);return m?m[1]:null;}
+function pvManifestPath(){return `plaene/${currentOrdnerId}/plaene.json`;}
+function pvPublicUrl(path){return `${SB_URL}/storage/v1/object/public/${SB_BUCKET}/${path}`;}
+async function pvLoadManifest(){
+  try{const r=await fetch(pvPublicUrl(pvManifestPath())+"?t="+Date.now(),{cache:"no-store"});if(!r.ok)return[];const j=await r.json();return Array.isArray(j)?j:[];}catch{return[];}
+}
+async function pvSaveManifest(){
+  await sbUploadFile(pvManifestPath(),new Blob([JSON.stringify(PV.plaene,null,1)],{type:"application/json"}));
+}
+function pvDate(s){const m=String(s||"").match(/(\d{1,2})\.(\d{1,2})\.(\d{4})/);if(m)return new Date(+m[3],m[2]-1,+m[1]);const i=String(s||"").match(/^(\d{4})-(\d{2})-(\d{2})/);return i?new Date(+i[1],i[2]-1,+i[3]):null;}
+function pvColor(r){
+  const heute=new Date();heute.setHours(0,0,0,0);const d=pvDate(r.nachfrist)||pvDate(r.termin);
+  if(r.status==="erledigt")return"#2E8B4F";
+  if(["offen","Aufgabe"].includes(r.status))return d&&d<heute?"#C1443B":"#C98A12";
+  if(r.status==="läuft")return"#0BA1E2";
+  return"#8A949C";
+}
+const PV_RANK={"#C1443B":4,"#C98A12":3,"#0BA1E2":2,"#8A949C":1,"#2E8B4F":0};
+function pvPoints(){
+  const out=[];
+  SECTIONS.forEach(sec=>{const ba=pvBA(sec.label);
+    (DATA[sec.key]||[]).forEach(r=>{if(!(r.titel||"").trim()&&!(r.inhalt||"").trim())return;
+      if(PV.hideDone&&r.status==="erledigt")return;
+      out.push({sec,ba,row:r,color:pvColor(r)});});});
+  return out;
+}
+function pvFindAnchor(ba,idx){const a=PV.anchors[(PV.plaene[idx]||{}).id];if(!a||!ba)return null;
+  if(a[ba])return a[ba];const parts=ba.split(".");while(parts.length>1){parts.pop();if(a[parts.join(".")])return a[parts.join(".")];}return null;}
+function pvEnsureModal(){
+  let m=document.getElementById("pv-modal");if(m)return m;
+  m=document.createElement("div");m.id="pv-modal";
+  m.innerHTML=`<style>
+  #pv-modal{position:fixed;inset:0;background:rgba(35,39,40,.55);z-index:3000;display:flex;align-items:stretch;justify-content:center;padding:18px}
+  #pv-modal .pv-box{background:#fff;border-radius:10px;flex:1;display:flex;flex-direction:column;overflow:hidden;max-width:1700px;box-shadow:0 12px 40px rgba(0,0,0,.3)}
+  #pv-modal .pv-head{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--it-linie,#E1E1E1);flex-wrap:wrap}
+  #pv-modal .pv-head b{font-size:14px}
+  #pv-modal .pv-tabs{background:var(--it-anthrazit,#2C353D);display:flex;gap:2px;padding:0 14px;align-items:center;min-height:38px}
+  #pv-modal .pv-tab{color:#A9B2B9;padding:10px 14px;font-weight:600;font-size:12.5px;cursor:pointer;position:relative;display:flex;gap:6px;align-items:center}
+  #pv-modal .pv-tab.on{color:#fff}#pv-modal .pv-tab.on::after{content:"";position:absolute;left:14px;right:14px;bottom:0;height:3px;background:var(--it-blau,#0BA1E2)}
+  #pv-modal .pv-tab .x{opacity:0;font-size:11px;color:#A9B2B9}#pv-modal .pv-tab:hover .x{opacity:1}
+  #pv-modal .pv-body{flex:1;display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:10px;padding:10px;background:var(--it-flaeche,#F0F2F3);min-height:0}
+  @media (max-width:900px){#pv-modal .pv-body{grid-template-columns:1fr}}
+  #pv-modal .pv-plan{background:#fff;border:1px solid #E1E1E1;border-radius:8px;overflow:auto;position:relative;min-height:0}
+  #pv-modal .pv-inner{position:relative;margin:0}
+  #pv-modal canvas{display:block;width:100%}
+  #pv-modal .pv-ctrl{position:sticky;top:8px;left:8px;z-index:5;display:inline-flex;gap:2px;margin:8px;background:#fff;border:1px solid #E1E1E1;border-radius:6px;padding:2px}
+  #pv-modal .pv-ctrl button{border:0;background:none;font:inherit;font-weight:700;cursor:pointer;padding:2px 9px}
+  #pv-modal .pv-pin{position:absolute;transform:translate(-50%,-50%);min-width:24px;height:24px;border-radius:12px;color:#fff;font-weight:700;font-size:11px;display:flex;align-items:center;justify-content:center;padding:0 7px;cursor:pointer;border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.35);white-space:nowrap;z-index:2}
+  #pv-modal .pv-pin.dim{opacity:.25}#pv-modal .pv-pin.sel{outline:3px solid #0BA1E2;outline-offset:2px;z-index:3}
+  #pv-modal .pv-halo{position:absolute;transform:translate(-50%,-50%);width:120px;height:120px;border-radius:50%;border:3px solid #0BA1E2;background:rgba(11,161,226,.12);pointer-events:none}
+  #pv-modal .pv-side{background:#fff;border:1px solid #E1E1E1;border-radius:8px;overflow:auto;min-height:0}
+  #pv-modal .pv-side-h{padding:9px 12px;border-bottom:1px solid #E1E1E1;position:sticky;top:0;background:#fff;z-index:1;font-size:12px}
+  #pv-modal .pv-leg{display:flex;gap:10px;flex-wrap:wrap;font-size:11px;color:#6B7680;margin-top:5px}
+  #pv-modal .pv-leg i{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:4px;vertical-align:-1px}
+  #pv-modal .pv-grp-h{display:flex;gap:8px;align-items:center;padding:7px 12px;background:#F0F2F3;font-weight:700;font-size:12px;cursor:pointer;border-top:1px solid #E1E1E1}
+  #pv-modal .pv-grp-h.sel{background:#E6F5FC;color:#0079A3}
+  #pv-modal .pv-pt{padding:6px 12px 6px 14px;border-top:1px solid #E1E1E1;display:grid;grid-template-columns:1fr auto;gap:6px;cursor:pointer;font-size:12px}
+  #pv-modal .pv-pt:hover{background:#E6F5FC}
+  #pv-modal .pv-pt .t{font-weight:600}#pv-modal .pv-pt .i{color:#6B7680;max-height:3em;overflow:hidden;white-space:pre-line}
+  #pv-modal .pv-pt .m{font-size:11px;margin-top:2px;display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+  #pv-modal .pv-st{font-size:10.5px;font-weight:700;border-radius:4px;padding:0 5px;color:#fff}
+  #pv-modal .pv-go{border:1px solid #E1E1E1;background:#fff;border-radius:5px;font-size:11px;cursor:pointer;padding:1px 6px;align-self:start;color:#0079A3}
+  #pv-modal .pv-empty{padding:40px 20px;text-align:center;color:#6B7680;font-size:13px}
+  #pv-modal .pv-note{font-size:11px;color:#6B7680;padding:8px 12px;border-top:1px solid #E1E1E1}
+  </style>
+  <div class="pv-box">
+    <div class="pv-head"><b>🗺 Plan-Ansicht</b><span id="pv-sub" style="color:#6B7680;font-size:12px"></span><span style="flex:1"></span>
+      <label style="font-size:12px;color:#6B7680;display:flex;gap:5px;align-items:center"><input type="checkbox" id="pv-hide-done" checked> Erledigte ausblenden</label>
+      <label class="hbtn hbtn-outline" style="position:relative;cursor:pointer">＋ Plan hochladen<input type="file" accept="application/pdf,.pdf" multiple id="pv-upload" style="position:absolute;inset:0;opacity:0;cursor:pointer"></label>
+      <button class="hbtn hbtn-gray" onclick="closePlanView()">Schließen</button></div>
+    <div class="pv-tabs" id="pv-tabs"></div>
+    <div class="pv-body">
+      <div class="pv-plan" id="pv-plan"><div class="pv-ctrl"><button onclick="pvZoom(1/1.4)" title="Verkleinern">−</button><button onclick="pvZoom(1.4)" title="Vergrößern">+</button></div><div class="pv-inner" id="pv-inner"></div></div>
+      <div class="pv-side" id="pv-side"></div>
+    </div>
+  </div>`;
+  document.body.appendChild(m);
+  m.addEventListener("click",e=>{if(e.target===m)closePlanView();});
+  m.querySelector("#pv-hide-done").addEventListener("change",e=>{PV.hideDone=e.target.checked;pvDrawPins();pvRenderSide();});
+  m.querySelector("#pv-upload").addEventListener("change",e=>{pvUpload([...e.target.files]);e.target.value="";});
+  document.addEventListener("keydown",e=>{if(e.key==="Escape"&&document.getElementById("pv-modal")?.style.display!=="none")closePlanView();});
+  return m;
+}
+async function openPlanView(){
+  if(!currentOrdnerId){showToast("Bitte das Protokoll zuerst einem Projektordner zuordnen – die Pläne gelten je Projekt.");return;}
+  const m=pvEnsureModal();m.style.display="flex";
+  const o=(typeof ORDNER!=="undefined"&&Array.isArray(ORDNER))?ORDNER.find(x=>x.id===currentOrdnerId):null;
+  document.getElementById("pv-sub").textContent=(o?o.name+" · ":"")+"Protokoll Nr. "+(document.getElementById("meta-nr")?.value||"–");
+  document.getElementById("pv-inner").innerHTML=`<div class="pv-empty">Lade Pläne …</div>`;
+  PV.selBA=null;PV.plaene=await pvLoadManifest();
+  if(PV.cur>=PV.plaene.length)PV.cur=0;
+  pvRenderTabs();pvRenderSide();await pvShow();
+}
+function closePlanView(){const m=document.getElementById("pv-modal");if(m)m.style.display="none";}
+function pvRenderTabs(){
+  const el=document.getElementById("pv-tabs");
+  el.innerHTML=PV.plaene.map((p,i)=>`<span class="pv-tab${i===PV.cur?" on":""}" data-i="${i}" title="${escHtml(p.name||"")}">${escHtml(p.label||p.name)}<span class="x" data-del="${i}" title="Plan entfernen">✕</span></span>`).join("")||`<span style="color:#A9B2B9;font-size:12px">Noch keine Pläne für dieses Projekt</span>`;
+  el.querySelectorAll(".pv-tab").forEach(t=>t.onclick=e=>{if(e.target.dataset.del!==undefined){pvRemove(+e.target.dataset.del);return;}PV.cur=+t.dataset.i;pvRenderTabs();pvShow();});
+}
+async function pvLoadPdfJs(){
+  await abLoadScript("https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js",()=>!!window.pdfjsLib);
+  window.pdfjsLib.GlobalWorkerOptions.workerSrc="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+}
+async function pvDoc(p){
+  if(!PV.docs[p.id]){await pvLoadPdfJs();PV.docs[p.id]=window.pdfjsLib.getDocument(p.url).promise;}
+  return PV.docs[p.id];
+}
+async function pvAnchorsFor(p){
+  if(PV.anchors[p.id])return PV.anchors[p.id];
+  const pg=await (await pvDoc(p)).getPage(1);const v=pg.getViewport({scale:1});const tc=await pg.getTextContent();const a={};
+  tc.items.forEach(it=>{const m=String(it.str||"").trim().match(/^#?BA\s*#?\s*(\d+(?:\.\d+)*[a-z]?)/i);if(!m)return;
+    (a[m[1]]=a[m[1]]||[]).push({x:it.transform[4]/v.width,y:1-it.transform[5]/v.height,label:it.str.trim()});});
+  PV.anchors[p.id]=a;return a;
+}
+async function pvShow(){
+  const inner=document.getElementById("pv-inner");const p=PV.plaene[PV.cur];
+  if(!p){inner.innerHTML=`<div class="pv-empty">Für dieses Projekt sind noch keine Pläne hinterlegt.<br><br>Über „＋ Plan hochladen“ die Grundrisse als PDF hinzufügen (z. B. UG, EG, OG).<br>Die Pins werden automatisch über die BA-Nummern im Plan gesetzt.</div>`;return;}
+  try{
+    // Anker aller Pläne laden (für „im anderen Geschoss“ und Springen); der aktuelle Plan zuerst
+    await pvAnchorsFor(p);
+    const pg=await (await pvDoc(p)).getPage(1);
+    const plan=document.getElementById("pv-plan");const base=pg.getViewport({scale:1});
+    const cssW=Math.max(300,(plan.clientWidth-4)*PV.zoom);const s=cssW/base.width;const dpr=Math.min(window.devicePixelRatio||1,2);
+    const vp=pg.getViewport({scale:s*dpr});const c=document.createElement("canvas");c.width=vp.width;c.height=vp.height;
+    await pg.render({canvasContext:c.getContext("2d"),viewport:vp}).promise;
+    if(PV.plaene[PV.cur]!==p)return;
+    inner.innerHTML="";inner.style.width=cssW+"px";inner.appendChild(c);
+    pvDrawPins();pvRenderSide();
+    PV.plaene.forEach(q=>{if(q!==p)pvAnchorsFor(q).then(()=>pvRenderSide()).catch(()=>{});});
+  }catch(err){console.error(err);inner.innerHTML=`<div class="pv-empty">Plan konnte nicht geladen werden: ${escHtml(err.message)}</div>`;}
+}
+function pvZoom(f){PV.zoom=Math.min(6,Math.max(1,PV.zoom*f));pvShow();}
+function pvDrawPins(){
+  const inner=document.getElementById("pv-inner");if(!inner)return;inner.querySelectorAll(".pv-pin,.pv-halo").forEach(e=>e.remove());
+  const byBA={};pvPoints().forEach(pt=>{if(pt.ba&&pvFindAnchor(pt.ba,PV.cur))(byBA[pt.ba]=byBA[pt.ba]||[]).push(pt);});
+  Object.entries(byBA).forEach(([ba,list])=>{
+    const offen=list.filter(pt=>!["Info","Festlegung","erledigt"].includes(pt.row.status)).length;
+    const worst=list.map(pt=>pt.color).sort((a,b)=>PV_RANK[b]-PV_RANK[a])[0];
+    pvFindAnchor(ba,PV.cur).forEach(a=>{const el=document.createElement("div");
+      el.className="pv-pin"+(PV.selBA&&PV.selBA!==ba?" dim":"")+(PV.selBA===ba?" sel":"");
+      el.style.left=(a.x*100)+"%";el.style.top=`calc(${a.y*100}% - 16px)`;el.style.background=worst;
+      el.textContent=`${ba} · ${offen}/${list.length}`;el.title=`${a.label}: ${offen} offen von ${list.length} Punkten`;
+      el.onclick=()=>{PV.selBA=PV.selBA===ba?null:ba;pvDrawPins();pvRenderSide();};inner.appendChild(el);});
+  });
+}
+function pvOrt(ba){if(!ba)return"keine BA-Nr.";const hits=PV.plaene.map((p,i)=>pvFindAnchor(ba,i)?(p.label||p.name):null).filter(Boolean);
+  return hits.length?"📍 "+hits.join(", "):(PV.plaene.length?"nicht im Plan":"");}
+function pvRenderSide(){
+  const side=document.getElementById("pv-side");if(!side)return;
+  const pts=pvPoints();const groups=[];const idx={};
+  pts.forEach(pt=>{if(!pt.ba)return;if(!(pt.sec.key in idx)){idx[pt.sec.key]=groups.length;groups.push({sec:pt.sec,ba:pt.ba,list:[]});}groups[idx[pt.sec.key]].list.push(pt);});
+  const ohneBA=SECTIONS.filter(s=>!pvBA(s.label)&&(DATA[s.key]||[]).length).map(s=>s.label);
+  let h=`<div class="pv-side-h"><b>Protokollpunkte mit BA-Bezug</b><div class="pv-leg"><span><i style="background:#C1443B"></i>überfällig</span><span><i style="background:#C98A12"></i>offen/Aufgabe</span><span><i style="background:#0BA1E2"></i>läuft</span><span><i style="background:#8A949C"></i>Info/Festlegung</span><span><i style="background:#2E8B4F"></i>erledigt</span></div></div>`;
+  if(!groups.length)h+=`<div class="pv-empty">Keine Abschnitte mit BA-Nummer gefunden.<br>Abschnitte z. B. „BA#9 Sushi“ nennen – die Nummer muss zur Beschriftung im Plan passen.</div>`;
+  groups.forEach(g=>{
+    h+=`<div class="pv-grp-h${PV.selBA===g.ba?" sel":""}" data-ba="${escHtml(g.ba)}">${escHtml(g.sec.label)}<span style="flex:1"></span><span style="font-weight:400;color:#6B7680;font-size:11px">${escHtml(pvOrt(g.ba))}</span></div>`;
+    if(PV.selBA&&PV.selBA!==g.ba)return;
+    g.list.forEach(pt=>{const r=pt.row;const t=r.nachfrist||r.termin;
+      h+=`<div class="pv-pt" data-rid="${r.id}" data-ba="${escHtml(pt.ba)}"><div>${r.titel?`<div class="t">${escHtml(r.titel)}</div>`:""}<div class="i">${escHtml(r.inhalt||"")}</div>
+        <div class="m"><span class="pv-st" style="background:${pt.color}">${escHtml(r.status)}</span>${t?`<span style="color:${pt.color}">📅 ${escHtml(String(t).split("·")[0].trim())}</span>`:""}<span style="color:#6B7680">${escHtml(r.verantwortlich||"")}</span></div></div>
+        <button class="pv-go" data-go="${r.id}" title="Diesen Punkt im Protokoll öffnen">↗ öffnen</button></div>`;});
+  });
+  if(ohneBA.length)h+=`<div class="pv-note">Ohne BA-Nummer (nicht verortbar): ${ohneBA.map(escHtml).join(" · ")}</div>`;
+  side.innerHTML=h;
+  side.querySelectorAll(".pv-grp-h").forEach(el=>el.onclick=()=>{const ba=el.dataset.ba;PV.selBA=PV.selBA===ba?null:ba;pvDrawPins();pvRenderSide();});
+  side.querySelectorAll(".pv-pt").forEach(el=>el.onclick=e=>{if(e.target.dataset.go)return;pvZeige(el.dataset.ba);});
+  side.querySelectorAll(".pv-go").forEach(b=>b.onclick=e=>{e.stopPropagation();pvOpenRow(+b.dataset.go);});
+}
+async function pvZeige(ba){
+  if(!pvFindAnchor(ba,PV.cur)){const i=PV.plaene.findIndex((p,j)=>pvFindAnchor(ba,j));if(i<0){showToast("BA "+ba+" ist in keinem hinterlegten Plan beschriftet.");return;}PV.cur=i;pvRenderTabs();await pvShow();}
+  const a=pvFindAnchor(ba,PV.cur)[0];const inner=document.getElementById("pv-inner");const plan=document.getElementById("pv-plan");
+  inner.querySelectorAll(".pv-halo").forEach(e=>e.remove());
+  const h=document.createElement("div");h.className="pv-halo";h.style.left=(a.x*100)+"%";h.style.top=`calc(${a.y*100}% - 16px)`;inner.appendChild(h);
+  plan.scrollTo({left:a.x*inner.clientWidth-plan.clientWidth/2,top:a.y*inner.clientHeight-plan.clientHeight/2,behavior:"smooth"});
+}
+function pvOpenRow(rowId){
+  const loc=findRowLoc(rowId);if(!loc)return;closePlanView();
+  activeSection=loc.sectionKey;expandedId=rowId;forceRender();
+  setTimeout(()=>{const el=document.getElementById("card-"+rowId);if(el)el.scrollIntoView({behavior:"smooth",block:"center"});},80);
+}
+function pvGuessLabel(name){const m=String(name).toUpperCase().match(/(?:^|[-_ .])(UG|KG|EG|DG|\dOG|OG\d?|\d\.OG|DACH)(?=[-_ .])/);return m?m[1]:String(name).replace(/\.pdf$/i,"");}
+async function pvUpload(files){
+  if(!files.length)return;
+  try{
+    for(const f of files){
+      if(!/\.pdf$/i.test(f.name)&&f.type!=="application/pdf"){showToast("Nur PDF-Pläne: "+f.name);continue;}
+      const label=prompt("Bezeichnung für den Plan (Reiter), z. B. UG, EG, OG:",pvGuessLabel(f.name));if(label===null)continue;
+      const id="pl"+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
+      const path=`plaene/${currentOrdnerId}/${id}-${f.name.replace(/[^A-Za-z0-9._-]+/g,"_")}`;
+      showToast("Lade „"+f.name+"“ hoch …");
+      const url=await sbUploadFile(path,f);
+      PV.plaene.push({id,label:label.trim()||pvGuessLabel(f.name),name:f.name,path,url,size:f.size,hochgeladen:new Date().toISOString().slice(0,10)});
+    }
+    const order=["KG","UG","EG","OG","1OG","1.OG","OG1","2OG","2.OG","OG2","DG","DACH"];
+    PV.plaene.sort((a,b)=>{const ia=order.indexOf(String(a.label).toUpperCase()),ib=order.indexOf(String(b.label).toUpperCase());return (ia<0?99:ia)-(ib<0?99:ib)||String(a.label).localeCompare(String(b.label),"de");});
+    await pvSaveManifest();PV.cur=Math.max(0,PV.plaene.length-1);pvRenderTabs();await pvShow();showToast("Plan gespeichert ✓");
+  }catch(err){alert("Hochladen fehlgeschlagen: "+err.message);}
+}
+async function pvRemove(i){
+  const p=PV.plaene[i];if(!p)return;
+  if(!confirm(`Plan „${p.label||p.name}“ aus diesem Projekt entfernen? Die PDF wird gelöscht.`))return;
+  PV.plaene.splice(i,1);
+  try{await pvSaveManifest();await sbDeleteFile(p.path);}catch(err){alert("Entfernen fehlgeschlagen: "+err.message);}
+  delete PV.docs[p.id];delete PV.anchors[p.id];PV.cur=0;pvRenderTabs();await pvShow();
+}
 function saveTpOptions(){
   const g=n=>document.querySelector(`input[name=${n}]:checked`)?.value;
   TP_OPT={on:document.getElementById("tpo-on").checked,weeks:+(g("tpo-w")||6),umfang:g("tpo-u")||"alle",dar:g("tpo-d")||"gantt",pos:g("tpo-p")||"vor"};
