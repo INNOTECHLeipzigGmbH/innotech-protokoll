@@ -4324,8 +4324,25 @@ async function abGo(){
         if(mode==="ordner")await abWrite(folder,f.name,blob);
         else{saveBlob(blob,f.name);await new Promise(r=>setTimeout(r,450));}
         okN++;L("✓ "+f.label+" ("+Math.max(1,Math.round(blob.size/1024))+" KB)","#15803d");
-      }catch(e){fails.push(f.label);L("✗ "+f.label+": "+(e&&e.message||e),"#C1443B");}
+      }catch(e){
+        fails.push(f.label);
+        if(mode==="ordner"&&e&&e.name==="NotFoundError"){
+          // Windows legt die Datei an, kann sie aber nicht beschreiben, wenn der Gesamtpfad zu lang ist
+          // (über ~250 Zeichen) oder der Ordner auf einem nicht erreichbaren Laufwerk liegt -> leere Datei wieder entfernen.
+          try{await folder.removeEntry(f.name);}catch(_){}
+          L("✗ "+f.label+": Datei konnte nicht geschrieben werden.","#C1443B");
+          AB.pathHint=true;
+        }else L("✗ "+f.label+": "+(e&&e.message||e),"#C1443B");
+      }
     }
+    if(AB.pathHint&&mode==="ordner"){
+      AB.pathHint=false;
+      // leeren Protokoll-Ordner wieder entfernen (nur wenn wirklich nichts darin liegt)
+      try{let leer=true;for await(const _e of folder.keys()){leer=false;break;}if(leer)await typDir.removeEntry(folName);}catch(_){}
+      L(`Ursache meist: Pfad zu lang (Windows-Grenze ~260 Zeichen) oder Ablage-Ordner nicht erreichbar. Gewählter Ablage-Ordner: „${root.name}“ – darunter entsteht „${projName} \\ ${typName} \\ ${folName}“. Bitte über „Ablage-Ordner wählen …“ einen kürzeren bzw. den richtigen Projekt-Ordner wählen.`,"#b45309");
+    }
+    // Nichts abgelegt -> nicht archivieren und nicht als „abgelegt“ vermerken
+    if(!okN){L(`Fertig mit ${fails.length} Fehler(n) – nichts abgelegt, Archiv und Ablage-Vermerk unverändert.`,"#C1443B");$("ab-go").disabled=false;return;}
     // 4) Archivieren
     const doArch=$("ab-arch").checked;
     abSetSetting(abKey(m),doArch);
