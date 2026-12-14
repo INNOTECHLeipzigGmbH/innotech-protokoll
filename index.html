@@ -2006,8 +2006,46 @@ async function gfLogout(){
   loadCloudList(); // GF-only Ordner/Protokolle wieder ausblenden
 }
 
+// Projekte aus dem Statusboard (kaufland_status) als Namensvorschläge: "<Projektnummer> <Projektname>",
+// Projekte, zu denen es schon einen Ordner gibt, werden ausgelassen.
+async function ordnerProjektVorschlaege(){
+  try{
+    const r=await fetch(`${SB_URL}/rest/v1/kaufland_status?select=id,data`,{headers:kaufHdr()});
+    if(!r.ok)return[];
+    const rows=await r.json();
+    return rows.map(row=>{
+      const d=row.data||{};const nr=(d.projektnummer||"").trim()||kaufNrFromProjekt(d.projekt)||"";
+      const name=(d.projekt||"").trim();
+      const vorschlag=(nr&&!name.startsWith(nr)?nr+" ":"")+name;
+      return{nr,name,vorschlag:vorschlag.trim(),angebot:!!d.ist_angebot};
+    }).filter(p=>p.vorschlag&&!ORDNER.some(o=>{const on=(o.name||"").trim();return on===p.vorschlag||(p.nr&&/^\d/.test(p.nr)&&on.startsWith(p.nr)&&!/\d/.test(on.charAt(p.nr.length)));}))
+      .sort((a,b)=>a.vorschlag.localeCompare(b.vorschlag,"de",{numeric:true}));
+  }catch{return[];}
+}
+function ordnerNameDialog(vorschlaege){
+  return new Promise(resolve=>{
+    const ov=document.createElement("div");
+    ov.style.cssText="position:fixed;inset:0;background:rgba(35,39,40,.45);z-index:3000;display:flex;align-items:center;justify-content:center";
+    ov.innerHTML=`<div style="background:#fff;border-radius:10px;padding:18px 20px;width:min(520px,calc(100% - 32px));box-shadow:0 12px 40px rgba(0,0,0,.25);font-size:13px">
+      <div style="font-size:14px;font-weight:700;margin-bottom:4px">📁 Neuer Projektordner</div>
+      <div style="font-size:11.5px;color:#6B7680;margin-bottom:10px">Projekt aus dem Statusboard wählen (Nummer und Name werden übernommen) oder frei benennen.</div>
+      ${vorschlaege.length?`<select id="on-sel" style="width:100%;padding:7px 8px;border:1px solid #D3D7DA;border-radius:6px;font:inherit;margin-bottom:8px"><option value="">– Projekt aus dem Statusboard wählen –</option>${vorschlaege.map((p,i)=>`<option value="${i}">${p.angebot?"📝 ":""}${escHtml(p.vorschlag)}</option>`).join("")}</select>`:""}
+      <input id="on-name" placeholder="Ordnername, z. B. 50337 Kaufland Naumburg 2900 - FIMA" style="width:100%;box-sizing:border-box;padding:7px 8px;border:1px solid #D3D7DA;border-radius:6px;font:inherit">
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px"><button class="hbtn hbtn-gray" id="on-cancel">Abbrechen</button><button class="hbtn hbtn-blue" id="on-ok">Anlegen</button></div></div>`;
+    document.body.appendChild(ov);
+    const inp=ov.querySelector("#on-name"),sel=ov.querySelector("#on-sel");
+    const done=v=>{ov.remove();resolve(v);};
+    if(sel)sel.onchange=()=>{const p=vorschlaege[+sel.value];if(p)inp.value=p.vorschlag;inp.focus();};
+    ov.querySelector("#on-cancel").onclick=()=>done(null);
+    ov.querySelector("#on-ok").onclick=()=>done(inp.value);
+    inp.onkeydown=e=>{if(e.key==="Enter")done(inp.value);if(e.key==="Escape")done(null);};
+    ov.onclick=e=>{if(e.target===ov)done(null);};
+    (sel||inp).focus();
+  });
+}
+
 async function addOrdner(){
-  const name=prompt("Projektordner benennen:");
+  const name=await ordnerNameDialog(await ordnerProjektVorschlaege());
   if(!name||!name.trim())return;
   const farbe=ORDNER_FARBEN[ORDNER.length%ORDNER_FARBEN.length];
   const id="ordner-"+Date.now();
@@ -2038,6 +2076,19 @@ async function delOrdner(id){
 
 function filterByOrdner(id){activeOrdner=id;renderOrdnerList();renderCloudList(window._cloudRows||[]);}
 
+// Direktlink aus dem Statusboard: ?ordner=<ordner-id> öffnet diesen Projektordner, ersatzweise
+// ?projektnummer=<nr> den Ordner, dessen Name mit dieser Nummer beginnt. Wird nur beim ersten Laden ausgewertet.
+function applyOrdnerUrlParam(){
+  if(window._ordnerUrlDone)return;window._ordnerUrlDone=true;
+  let q;try{q=new URLSearchParams(location.search);}catch{return;}
+  const id=(q.get("ordner")||"").trim(),nr=(q.get("projektnummer")||"").trim();
+  if(!id&&!nr)return;
+  let o=id?ORDNER.find(x=>x.id===id):null;
+  if(!o&&nr)o=ORDNER.find(x=>{const n=(x.name||"").trim();return n.startsWith(nr)&&!/[0-9A-Za-z]/.test(n.charAt(nr.length));});
+  if(o){activeOrdner=o.id;setTimeout(()=>{const el=document.querySelector(`[data-ordner-id="${o.id}"]`);if(el)el.scrollIntoView({block:"nearest"});showToast("📁 "+o.name);},50);}
+  else setTimeout(()=>showToast("Projektordner aus dem Link nicht gefunden"+(gfSession?"":" (evtl. nur mit GF-Anmeldung sichtbar)")),50);
+}
+
 function renderOrdnerList(){
   const list=document.getElementById("ordner-list");if(!list)return;
   if(!ORDNER.length){list.innerHTML='<div style="padding:14px;text-align:center;font-size:12px;color:#8C969E">Noch keine Ordner</div>';return;}
@@ -2045,7 +2096,7 @@ function renderOrdnerList(){
   ORDNER.forEach(o=>{
     const isActive=activeOrdner===o.id;
     const count=(window._cloudRows||[]).filter(r=>r.data?.meta?.ordner_id===o.id).length;
-    const div=document.createElement("div");
+    const div=document.createElement("div");div.dataset.ordnerId=o.id;
     div.style.cssText=`padding:9px 14px;cursor:pointer;display:flex;align-items:center;gap:8px;border-left:3px solid ${isActive?o.farbe:"transparent"};background:${isActive?"#E6F5FC":""};transition:background .1s`;
     div.onmouseover=()=>{if(!isActive)div.style.background="#F7F8F8";};
     div.onmouseout=()=>{if(!isActive)div.style.background="";};
@@ -2453,6 +2504,7 @@ async function loadCloudList(){
         if(changed)idFixOrdners.push(o);
       }
     });
+    applyOrdnerUrlParam();
     idFixOrdners.forEach(o=>sbUpsertOrdner(o));
     window._cloudRows=rows;
     renderOrdnerList(); renderCloudList(rows);
