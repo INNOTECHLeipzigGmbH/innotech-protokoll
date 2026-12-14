@@ -478,6 +478,7 @@ body{font-family:'Open Sans',Helvetica,Arial,sans-serif;background:#F0F2F3;color
       <label>Protokollführer <input id="meta-autor" placeholder="Name …" style="width:110px" oninput="syncMetaToSection00();debouncedSave()"></label>
       <div id="sync-status"><div id="sync-dot"></div><span id="sync-label">—</span></div>
       <button class="hbtn hbtn-outline" onclick="openTeilnehmerModal()">👥 Teilnehmer</button>
+      <button class="hbtn hbtn-outline" id="btn-agenda" onclick="openAgenda()" title="Agenda für die nächste Besprechung aus diesem Protokoll erstellen – als PDF oder Mail-Entwurf">📋 Agenda</button>
       <button class="hbtn hbtn-outline" id="btn-plan" onclick="openPlanView()" title="Protokollpunkte auf dem Grundriss anzeigen – Verortung über die BA-Nummern im Plan">🗺 Plan</button>
       <button class="hbtn hbtn-outline" id="sperre-btn" onclick="openSperreModal()">🔓 Sperrvermerk</button>
       <button class="hbtn hbtn-outline gf-toggle-btn-el" onclick="gfToggle()">🔒 GF-Anmeldung</button>
@@ -780,6 +781,7 @@ table.sp-pw>tbody>tr,table.sp-pw>tbody>tr>td{page-break-inside:auto!important;br
   out=out.slice(0,i)+"</td></tr></tbody></table>"+out.slice(i);
   return out;
 }
+let AGENDA=null; // Agenda für die nächste Besprechung (gehört zum aktuellen Protokoll)
 let TN_ANWESEND={}; // {teilnehmerId: true} – Anwesenheit gilt nur für das aktuelle Protokoll
 let _historyErledigt=null; // null=noch nicht geladen; sonst Array erledigter Punkte aus früheren Protokollen desselben Ordners
 let _historyLoading=false;
@@ -2676,6 +2678,8 @@ async function continueCloud(id){
   _historyErledigt=null;historyOpenKeys.clear();
   SECTIONS=secs; DATA={}; uid=1;
   secs.forEach(sec=>{DATA[sec.key]=newData[sec.key].map(r=>mk({...r}));});
+  AGENDA=null;
+  agendaEigeneUebernehmen(old.agenda); // eigene Agenda-Punkte werden neue Zeilen im Folgeprotokoll
   activeSection=SECTIONS[0]?.key||"";
   const m=old.meta||{};
   document.getElementById("meta-proj").value=m.proj||"";
@@ -2739,7 +2743,7 @@ function startNew(template){
   DATA={}; uid=1; isPrevMode=false; currentProtoType=template||'profi';
   HIDE_TN_PRINT=false;
   SPERRE=normSperre();updateSperreBtn();
-  TN_ANWESEND={};
+  TN_ANWESEND={};AGENDA=null;
   _historyErledigt=null;historyOpenKeys.clear();
   SECTIONS.forEach(s=>DATA[s.key]=[]);
   activeSection=SECTIONS[0].key;
@@ -2775,6 +2779,7 @@ function editJSON(file){
     SPERRE=normSperre(parsed.sperre);updateSperreBtn();
     TP_OPT={...TP_DEFAULT,...(parsed.tpOpt||{})};
     TN_ANWESEND=parsed.anwesend||{};
+    AGENDA=parsed.agenda||null;
     _historyErledigt=null;historyOpenKeys.clear();
     SECTIONS.forEach(sec=>{DATA[sec.key]=(parsed.data?.[sec.key]||[]).map(r=>mk({...r,fromPrev:false}));});
     activeSection=SECTIONS[0]?.key||"";
@@ -2810,6 +2815,7 @@ function applyDoc(parsed,asPrev){
   HIDE_TN_PRINT=!!parsed.hideTeilnehmerDruck;
   SPERRE=normSperre(parsed.sperre);updateSperreBtn();
   TP_OPT={...TP_DEFAULT,...(parsed.tpOpt||{})};
+  AGENDA=asPrev?null:(parsed.agenda||null);
   TN_ANWESEND=asPrev?{}:(parsed.anwesend||{}); // Anwesenheit gilt nur pro Protokoll, nicht bei Fortsetzung
   _historyErledigt=null;historyOpenKeys.clear();
   SECTIONS.forEach(sec=>{DATA[sec.key]=(parsed.data?.[sec.key]||[]).map(r=>mk({
@@ -2890,7 +2896,7 @@ function buildDoc(){
     sperre:SPERRE,
     tpOpt:TP_OPT,
     meta:{nr:document.getElementById("meta-nr").value,proj:document.getElementById("meta-proj").value,typ:document.getElementById("meta-typ").value,datum:document.getElementById("meta-datum").value,next:document.getElementById("meta-next").value,autor:document.getElementById("meta-autor").value,savedAt:new Date().toISOString(),ordner_id:currentOrdnerId||(document._lastKnownOrdnerId||""),archiviert:currentArchiviert?true:undefined,archiviert_am:currentArchiviert&&currentArchiviertAm?currentArchiviertAm:undefined,abgelegt:currentAbgelegt||undefined},
-    sections:SECTIONS,data:dataClean,anwesend:TN_ANWESEND
+    sections:SECTIONS,data:dataClean,anwesend:TN_ANWESEND,agenda:AGENDA||undefined
   };
 }
 
@@ -4479,6 +4485,198 @@ ${nextRaw?`<p>Die nächste Besprechung findet am <b>${e(de(nextRaw))}</b> statt.
   }catch(err){
     console.error(err);alert("Mail-Entwurf konnte nicht erstellt werden: "+(err&&err.message||err));
   }finally{btn.disabled=false;btn.textContent=old;}
+}
+
+/* ── Agenda für die nächste Besprechung ──
+      Vorschlag aus dem geöffneten Protokoll (überfällig / fällig bis zum Termin / laufend je Abschnitt)
+      plus eigene Punkte. Ausgabe als PDF oder Outlook-Entwurf (.eml). Gespeichert wird die Agenda im
+      Protokoll (Feld "agenda"); eigene Punkte werden beim Fortsetzen neue Zeilen im Folgeprotokoll. ── */
+const AG_ZU=/^(erledigt|Info|Festlegung)$/i;
+function agDate(t){const m=String(t||"").match(/(\d{1,2})\.(\d{1,2})\.(\d{4})/);return m?new Date(+m[3],+m[2]-1,+m[1]):null;}
+function agIso(d){return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");}
+function agDe(iso){if(!iso)return"";const d=new Date(iso+"T00:00");return d.toLocaleDateString("de-DE",{weekday:"short",day:"2-digit",month:"2-digit",year:"numeric"});}
+function agKw(t){const m=String(t||"").match(/KW\s*(\d+)/i);return m?"KW "+m[1]:"";}
+function agFirma(v){return String(v||"").split(/\s*,\s*/).filter(Boolean).map(x=>x.replace(/\s+(GmbH|AG|KG|mbH|GmbH & Co\. KG|e\.K\.)$/i,"").replace(/Regeltechnischer Service|Feuerschutz und Sicherheitstechnik/,"").trim()).join(", ");}
+function agInit(){
+  const g=id=>document.getElementById(id).value;
+  if(!AGENDA){
+    let d=g("meta-next");
+    if(!d){const b=g("meta-datum")?new Date(g("meta-datum")+"T00:00"):new Date();b.setDate(b.getDate()+7);d=agIso(b);}
+    AGENDA={datum:d,zeit:"",ort:"",ziel:"",aus:{},eigene:[],min:{}};
+  }
+  AGENDA.aus=AGENDA.aus||{};AGENDA.eigene=AGENDA.eigene||[];AGENDA.min=AGENDA.min||{};
+}
+function agVorschlag(){
+  const heute=new Date();heute.setHours(0,0,0,0);
+  const termin=AGENDA.datum?new Date(AGENDA.datum+"T00:00"):heute;
+  const ueber=[],faellig=[],laufend=[];
+  SECTIONS.forEach(sec=>{
+    const lauf=[];
+    (DATA[sec.key]||[]).forEach(r=>{
+      if(AG_ZU.test(r.status||"")||!(String(r.titel||"").trim()||String(r.inhalt||"").trim()))return;
+      if(/protokollinformation/i.test(sec.label||"")&&/^teilnehmer$/i.test(String(r.titel||"").trim()))return;
+      const d=agDate(r.termin);
+      const it={rid:r._rid,sec:sec.label||"",titel:String(r.titel||"").trim()||String(r.inhalt||"").trim().split("\n")[0].slice(0,70),wer:r.verantwortlich||"",termin:r.termin||"",kw:agKw(r.termin),status:r.status||"",d};
+      if(d&&d<heute)ueber.push(it);else if(d&&d<=termin)faellig.push(it);else lauf.push(it);
+    });
+    if(lauf.length)laufend.push({key:sec.key,sec:sec.label||"",items:lauf});
+  });
+  ueber.sort((a,b)=>a.d-b.d);faellig.sort((a,b)=>a.d-b.d);
+  return{ueber,faellig,laufend};
+}
+function agTops(){
+  const v=agVorschlag(),A=AGENDA,an=it=>!A.aus[it.rid];
+  const nr=String(nrNum(document.getElementById("meta-nr").value)).padStart(2,"0");
+  const tops=[{k:"freigabe",t:`Freigabe Protokoll Nr. ${nr}`,items:[],min:5}];
+  if(v.ueber.length)tops.push({k:"ueber",t:"Überfällige Punkte",items:v.ueber,min:15});
+  if(v.faellig.length)tops.push({k:"faellig",t:"Fällig bis zur Besprechung",items:v.faellig,min:10});
+  if(v.laufend.length)tops.push({k:"laufend",t:"Laufende Themen je Bauabschnitt",groups:v.laufend,items:v.laufend.flatMap(g=>g.items),min:30});
+  tops.push({k:"eigene",t:"Weitere Themen",items:A.eigene.map(e=>({rid:e.id,titel:e.titel,wer:e.wer,sec:"",neu:true})),min:10});
+  tops.push({k:"versch",t:"Verschiedenes, nächster Termin",items:[],min:5});
+  tops.forEach(t=>{if(A.min[t.k]!=null)t.min=A.min[t.k];t.an=t.items.filter(an);});
+  return tops.filter(t=>t.k==="freigabe"||t.k==="versch"||t.k==="eigene"||t.items.length);
+}
+function agSave(){debouncedSave();}
+function openAgenda(){
+  if(!currentId){showToast("Erst ein Protokoll öffnen");return;}
+  agInit();
+  let m=document.getElementById("ag-modal");
+  if(!m){
+    m=document.createElement("div");m.id="ag-modal";
+    m.style.cssText="position:fixed;inset:0;background:rgba(35,39,40,.45);z-index:2500;display:flex;align-items:flex-start;justify-content:center;overflow:auto;padding:30px 12px";
+    m.onclick=e=>{if(e.target===m)closeAgenda();};
+    document.body.appendChild(m);
+  }
+  m.style.display="flex";agRender();
+}
+function closeAgenda(){const m=document.getElementById("ag-modal");if(m)m.style.display="none";}
+function agSet(f,v){AGENDA[f]=v;agSave();if(f==="datum")agRender();}
+function agToggle(rid,on){if(on)delete AGENDA.aus[rid];else AGENDA.aus[rid]=true;agSave();agRender();}
+function agToggleGrp(key,on){(DATA[key]||[]).forEach(r=>{if(on)delete AGENDA.aus[r._rid];else AGENDA.aus[r._rid]=true;});agSave();agRender();}
+function agMin(k,v){AGENDA.min[k]=Math.max(0,parseInt(v,10)||0);agSave();agRender();}
+function agAdd(){
+  const t=document.getElementById("ag-new-t"),w=document.getElementById("ag-new-w"),s=document.getElementById("ag-new-s");
+  if(!t.value.trim()){t.focus();t.style.borderColor="#C1443B";return;}
+  AGENDA.eigene.push({id:"ag-"+Date.now().toString(36),titel:t.value.trim(),wer:w.value.trim(),sec:s.value});
+  agSave();agRender();setTimeout(()=>{const n=document.getElementById("ag-new-t");if(n)n.focus();},0);
+}
+function agDel(id){AGENDA.eigene=AGENDA.eigene.filter(e=>e.id!==id);agSave();agRender();}
+function agRender(){
+  const m=document.getElementById("ag-modal");if(!m)return;
+  const A=AGENDA,e=escHtml,tops=agTops();
+  const g=id=>document.getElementById(id).value;
+  const nrNext=String(nrNum(g("meta-nr"))+1).padStart(2,"0");
+  const sum=tops.reduce((s,t)=>s+(+t.min||0),0);
+  const pill=(txt,c,bg)=>`<span style="font-size:10.5px;padding:1px 7px;border-radius:9px;background:${bg};color:${c};white-space:nowrap">${e(txt)}</span>`;
+  const itemRow=(it,kind)=>{
+    const on=!A.aus[it.rid];
+    const badge=kind==="ueber"?pill("seit "+(it.kw||it.termin),"#C1443B","#FBE9E7"):kind==="faellig"?pill(it.kw||it.termin,"#9A6A0E","#FBF1DC"):it.status==="läuft"?pill("läuft","#0878AB","#E6F5FC"):it.kw?pill(it.kw,"#6B7680","#F0F1F2"):"";
+    return `<label style="display:flex;align-items:center;gap:8px;padding:4px 0 4px 4px;border-top:1px solid #F0F1F2;cursor:pointer;${on?"":"opacity:.5"}"><input type="checkbox" ${on?"checked":""} onchange="agToggle('${e(it.rid)}',this.checked)"><span style="flex:1;min-width:0">${kind!=="laufend"&&it.sec?`<span style="color:#8C969E">${e(it.sec)} · </span>`:""}${e(it.titel)}</span><span style="color:#6B7680;font-size:11.5px;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${e(it.wer)}">${e(agFirma(it.wer))}</span>${badge}</label>`;
+  };
+  const defSec=(SECTIONS.find(s=>!/protokollinformation|grundlagen|termine/i.test(s.label||""))||SECTIONS[0]||{}).key;
+  const secOpts=SECTIONS.map(s=>`<option value="${e(s.key)}"${s.key===defSec?" selected":""}>${e(s.label||s.key)}</option>`).join("");
+  let body="";
+  tops.forEach((t,i)=>{
+    body+=`<div style="display:flex;align-items:center;gap:8px;margin:12px 0 3px;font-weight:700;color:#232728"><span style="flex:1">TOP ${i+1} ${e(t.t)}${t.items.length?` <span style="font-weight:400;color:#8C969E;font-size:11.5px">${t.an.length} von ${t.items.length}</span>`:""}</span><input type="number" min="0" step="5" value="${t.min}" onchange="agMin('${t.k}',this.value)" style="width:52px;padding:2px 4px;border:1px solid #D3D7DA;border-radius:5px;font:inherit;font-weight:400" title="Minuten"><span style="font-weight:400;color:#8C969E;font-size:11.5px">min</span></div>`;
+    if(t.k==="laufend"){
+      t.groups.forEach(gp=>{
+        const anz=gp.items.filter(it=>!A.aus[it.rid]).length;
+        body+=`<details style="border-top:1px solid #F0F1F2"><summary style="display:flex;align-items:center;gap:8px;padding:4px 0 4px 4px;cursor:pointer;list-style:none"><input type="checkbox" ${anz?"checked":""} onclick="event.stopPropagation()" onchange="agToggleGrp('${e(gp.key)}',this.checked)"><span style="flex:1">${e(gp.sec)}</span><span style="color:#8C969E;font-size:11.5px">${anz} von ${gp.items.length} ▾</span></summary><div style="padding-left:20px">${gp.items.map(it=>itemRow(it,"laufend")).join("")}</div></details>`;
+      });
+    }else if(t.k==="eigene"){
+      body+=A.eigene.map(x=>`<div style="display:flex;align-items:center;gap:8px;padding:4px 0 4px 4px;border-top:1px solid #F0F1F2">${pill("neu","#2E8B4F","#E7F4EC")}<span style="flex:1">${e(x.titel)}</span><span style="color:#6B7680;font-size:11.5px">${e(x.wer)}</span><span style="color:#8C969E;font-size:11px;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="kommt beim Fortsetzen als neue Zeile in diesen Abschnitt">→ ${e((SECTIONS.find(s=>s.key===x.sec)||{}).label||"")}</span><button class="hbtn hbtn-gray" style="padding:1px 7px" onclick="agDel('${e(x.id)}')" title="Entfernen">✕</button></div>`).join("");
+      body+=`<div style="display:flex;gap:6px;padding:6px 0 0 4px;flex-wrap:wrap"><input id="ag-new-t" placeholder="Eigenen Punkt hinzufügen, z. B. Ablauf Weihnachtspause" style="flex:2 1 220px;padding:5px 7px;border:1px solid #D3D7DA;border-radius:5px;font:inherit" onkeydown="if(event.key==='Enter')agAdd()" oninput="this.style.borderColor='#D3D7DA'"><input id="ag-new-w" placeholder="Wer" style="flex:1 1 90px;padding:5px 7px;border:1px solid #D3D7DA;border-radius:5px;font:inherit" onkeydown="if(event.key==='Enter')agAdd()"><select id="ag-new-s" title="Abschnitt im nächsten Protokoll" style="flex:1 1 140px;padding:5px;border:1px solid #D3D7DA;border-radius:5px;font:inherit">${secOpts}</select><button class="hbtn hbtn-blue" onclick="agAdd()">+ Punkt</button></div>`;
+    }else body+=t.items.map(it=>itemRow(it,t.k)).join("");
+  });
+  const inp=(f,ph,w,type)=>`<input ${type?`type="${type}"`:""} value="${e(A[f]||"")}" placeholder="${ph}" onchange="agSet('${f}',this.value)" style="${w};padding:5px 7px;border:1px solid #D3D7DA;border-radius:5px;font:inherit">`;
+  m.innerHTML=`<div style="background:#fff;border-radius:10px;width:min(860px,100%);box-shadow:0 12px 40px rgba(0,0,0,.25);font-size:12.5px;color:#3A4349">
+    <div style="display:flex;align-items:center;gap:8px;padding:12px 18px;border-bottom:3px solid #0BA1E2">
+      <div style="flex:1"><div style="font-size:15px;font-weight:700;color:#232728">📋 Agenda ${e(g("meta-typ")||"Besprechung")} Nr. ${nrNext}</div><div style="color:#8C969E;font-size:11.5px">aus Protokoll Nr. ${e(g("meta-nr"))}${g("meta-datum")?" vom "+e(agDe(g("meta-datum"))):""} · ${e(g("meta-proj"))}</div></div>
+      <button class="hbtn hbtn-outline" id="ag-pdf" onclick="agPdf()">⎙ PDF</button><button class="hbtn hbtn-blue" id="ag-mail" onclick="agMail()">✉ Senden</button><button class="hbtn hbtn-gray" onclick="closeAgenda()">✕</button>
+    </div>
+    <div style="padding:12px 18px 16px">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">${inp("datum","","flex:0 0 150px","date")}${inp("zeit","10:00 – 11:30","flex:0 0 130px")}${inp("ort","Ort, z. B. Baustelle, Container","flex:1 1 200px")}</div>
+      ${inp("ziel","Ziel der Besprechung, z. B. Restarbeiten vor der Weihnachtspause klären","width:100%;box-sizing:border-box")}
+      ${body}
+      <div style="margin-top:12px;color:#8C969E;font-size:11.5px">Gesamt ${sum} min · Info, Festlegung und erledigte Punkte bleiben draußen · Haken entfernen = nicht auf die Agenda · eigene Punkte kommen beim Fortsetzen als neue Zeilen ins nächste Protokoll</div>
+    </div></div>`;
+}
+function agHtml(){
+  const A=AGENDA,e=escHtml,tops=agTops(),g=id=>document.getElementById(id).value;
+  const nrNext=String(nrNum(g("meta-nr"))+1).padStart(2,"0");
+  const logoSrc=typeof LOGO_DATA==="string"?LOGO_DATA:"";
+  let rows="",i=0;
+  tops.forEach(t=>{
+    i++;
+    rows+=`<tr class="th"><td class="n">${i}</td><td colspan="2"><b>${e(t.t)}</b></td><td class="r">${t.min?t.min+" min":""}</td></tr>`;
+    let j=0;
+    const line=it=>{j++;const ov=it.d&&it.d<new Date(new Date().toDateString());return `<tr><td class="n">${i}.${j}</td><td>${t.k!=="laufend"&&it.sec?`<span class="s">${e(it.sec)}</span> `:""}${e(it.titel)}</td><td>${e(agFirma(it.wer))}</td><td class="r"${ov?' style="color:#C1443B"':""}>${e(it.kw||"")}</td></tr>`;};
+    if(t.k==="laufend")t.groups.forEach(gp=>{const its=gp.items.filter(it=>!A.aus[it.rid]);if(!its.length)return;rows+=`<tr><td></td><td colspan="3" class="gh">${e(gp.sec)}</td></tr>`;its.forEach(it=>rows+=line(it));});
+    else t.an.forEach(it=>rows+=line(it));
+  });
+  const sum=tops.reduce((s,t)=>s+(+t.min||0),0);
+  return `<!DOCTYPE html><html lang="de"><head><meta charset="UTF-8"><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Open+Sans:wght@400;600;700&display=swap"><style>
+*{box-sizing:border-box}body{margin:0;padding:14pt 18pt;font-family:'Open Sans',Helvetica,Arial,sans-serif;color:#232728;background:#fff;font-size:9.5pt}
+.hd{display:flex;justify-content:space-between;align-items:flex-end;border-bottom:2.5pt solid #0BA1E2;padding-bottom:6pt;margin-bottom:9pt}
+h2{font-size:15pt;margin:0}.sub{color:#3A4349}.meta{margin:0 0 9pt;line-height:1.55}.meta b{display:inline-block;width:62pt;color:#6B7680;font-weight:600}
+table{width:100%;border-collapse:collapse}td{padding:3pt 4pt;border-bottom:.5pt solid #E1E1E1;vertical-align:top}.n{width:28pt;color:#6B7680}.r{text-align:right;white-space:nowrap;width:52pt}
+tr.th td{background:#E6F5FC;border-bottom:1pt solid #0BA1E2;padding-top:5pt}.s{color:#8C969E}.gh{color:#0878AB;font-weight:600;padding-top:5pt}
+.ft{margin-top:12pt;color:#6B7680;font-size:8.5pt;line-height:1.5}</style></head><body>
+<div class="hd"><div><h2>Einladung und Agenda</h2><div class="sub">${e(g("meta-typ")||"Besprechung")} Nr. ${nrNext} · ${e(g("meta-proj"))}</div></div>${logoSrc?`<img src="${e(logoSrc)}" style="height:28pt">`:`<b style="color:#0BA1E2">INNOTECH</b>`}</div>
+<div class="meta"><b>Termin</b>${e(agDe(A.datum))}${A.zeit?" · "+e(A.zeit):""}<br>${A.ort?`<b>Ort</b>${e(A.ort)}<br>`:""}${A.ziel?`<b>Ziel</b>${e(A.ziel)}<br>`:""}<b>Grundlage</b>Protokoll Nr. ${e(g("meta-nr"))}${g("meta-datum")?" vom "+e(agDe(g("meta-datum"))):""} · Dauer ca. ${sum} min</div>
+<table>${rows}</table>
+<div class="ft">Bitte den aktuellen Stand zu Ihren Punkten mitbringen. Ergänzungen zur Agenda gern vorab an ${e(g("meta-autor")||"den Protokollführer")}.</div>
+</body></html>`;
+}
+function agFileName(){
+  const g=id=>document.getElementById(id).value;
+  const projS=(g("meta-proj")||"Projekt").replace(/[^a-z0-9]/gi,"-").slice(0,30);
+  return `${AGENDA.datum||agIso(new Date())}_INNO_${projS}_Agenda_Nr${String(nrNum(g("meta-nr"))+1).padStart(2,"0")}.pdf`;
+}
+async function agPdf(){
+  const b=document.getElementById("ag-pdf");if(b.disabled)return;const o=b.textContent;b.disabled=true;b.textContent="⏳ …";
+  try{saveBlob(await abHtmlToPdf(agHtml(),false),agFileName());showToast("⎙ Agenda als PDF gespeichert");}
+  catch(err){console.error(err);alert("PDF konnte nicht erstellt werden: "+(err&&err.message||err));}
+  finally{b.disabled=false;b.textContent=o;}
+}
+async function agMail(){
+  const b=document.getElementById("ag-mail");if(b.disabled)return;const o=b.textContent;b.disabled=true;b.textContent="⏳ PDF wird erstellt …";
+  try{
+    const g=id=>document.getElementById(id).value,A=AGENDA,e=escHtml;
+    const tn=getTeilnehmer(),to=tn.filter(t=>t.verteiler&&String(t.mail||"").includes("@"));
+    const name=agFileName(),blob=await abHtmlToPdf(agHtml(),false);
+    const nrNext=String(nrNum(g("meta-nr"))+1).padStart(2,"0"),typ=g("meta-typ").trim(),proj=g("meta-proj").trim(),autor=g("meta-autor").trim();
+    const subject=`Einladung und Agenda${typ?" – "+typ:""} Nr. ${nrNext}${proj?" – "+proj:""} am ${agDe(A.datum)}`;
+    const html=`<!DOCTYPE html><html><head><meta charset="UTF-8"></head><body style="font-family:'Open Sans',Arial,sans-serif;font-size:10.5pt;color:#232728">
+<p>Sehr geehrte Damen und Herren,</p>
+<p>hiermit laden wir Sie zur ${e(typ||"Besprechung")} Nr. ${nrNext} ein${proj?" (Projekt <b>"+e(proj)+"</b>)":""}:</p>
+<p><b>${e(agDe(A.datum))}${A.zeit?", "+e(A.zeit):""}</b>${A.ort?"<br>"+e(A.ort):""}</p>
+${A.ziel?`<p>Ziel: ${e(A.ziel)}</p>`:""}
+<p>Die Agenda finden Sie im Anhang. Bitte bringen Sie den aktuellen Stand zu Ihren Punkten mit, insbesondere zu den überfälligen Aufgaben.</p>
+<p>Mit freundlichen Grüßen<br>${e(autor)}${autor?"<br>":""}INNOTECH Leipzig GmbH</p></body></html>`;
+    const bd="----=_INNOTECH_"+Date.now().toString(36);
+    let m="";
+    if(to.length)m+="To: "+to.map(mailAddr).join(",\r\n ")+"\r\n";
+    m+="Subject: "+mailHdr(subject)+"\r\nX-Unsent: 1\r\nMIME-Version: 1.0\r\n"+`Content-Type: multipart/mixed; boundary="${bd}"\r\n\r\n`;
+    m+=`--${bd}\r\nContent-Type: text/html; charset="utf-8"\r\nContent-Transfer-Encoding: base64\r\n\r\n`+mailWrap(mailB64Utf8(html));
+    const fn=mailHdr(name);
+    m+=`--${bd}\r\nContent-Type: application/pdf; name="${fn}"\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename="${fn}"\r\n\r\n`+mailWrap(await mailBlobB64(blob));
+    m+=`--${bd}--\r\n`;
+    saveBlob(new Blob([m],{type:"message/rfc822"}),name.replace(/\.pdf$/i,"")+".eml");
+    showToast(to.length?`✉ Agenda-Entwurf an ${to.length} Empfänger erstellt – Datei öffnen, prüfen, senden`:"✉ Entwurf erstellt – kein Verteiler mit E-Mail, Empfänger in Outlook eintragen");
+  }catch(err){console.error(err);alert("Mail-Entwurf konnte nicht erstellt werden: "+(err&&err.message||err));}
+  finally{b.disabled=false;b.textContent=o;}
+}
+// Beim Fortsetzen: eigene Agenda-Punkte des Vorgängerprotokolls als neue, offene Zeilen anlegen
+function agendaEigeneUebernehmen(ag){
+  if(!ag||!Array.isArray(ag.eigene)||!ag.eigene.length)return;
+  let n=0;
+  ag.eigene.forEach(x=>{
+    const key=SECTIONS.some(s=>s.key===x.sec)?x.sec:(SECTIONS.find(s=>!/protokollinformation|grundlagen/i.test(s.label||""))||SECTIONS[0]||{}).key;
+    if(!key)return;
+    (DATA[key]=DATA[key]||[]).push(mkNew({titel:x.titel,verantwortlich:x.wer||"",status:"offen"}));n++;
+  });
+  if(n)setTimeout(()=>showToast(`📋 ${n} Punkt${n>1?"e":""} aus der Agenda übernommen`),400);
 }
 
 /* ── INIT ── */
